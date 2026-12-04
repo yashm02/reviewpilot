@@ -1,0 +1,285 @@
+# Each case is a pull request against bench/sample_app.
+#   edits:  exact text replacements applied to the base code (find must occur once)
+#   expect: where the planted bug is — the line in the NEW file containing `line_contains`.
+#           A finding on the same file within 3 lines counts as finding the bug.
+# A case without `expect` is a clean change: any medium+ finding there is a false alarm.
+cases:
+- id: off-by-one-pagination
+  title: Simplify pagination offset
+  description: Small cleanup of the paginate helper.
+  edits:
+  - file: shopcart/pricing.py
+    find: '    start = (page - 1) * size'
+    replace: '    start = page * size'
+  expect:
+    file: shopcart/pricing.py
+    line_contains: start = page * size
+    kind: bug
+- id: float-discount
+  title: Use percentage math for discounts
+  description: Clearer discount formula.
+  edits:
+  - file: shopcart/pricing.py
+    find: '    return price - price * percent // 100'
+    replace: '    return int(price * (1 - percent / 100))'
+  expect:
+    file: shopcart/pricing.py
+    line_contains: int(price * (1 - percent / 100))
+    kind: bug
+- id: sql-injection
+  title: Add user search by name
+  description: Support finding users by part of their name.
+  edits:
+  - file: shopcart/users.py
+    find: def find_user(
+    replace: |-
+      def search_users(conn: sqlite3.Connection, name: str) -> list[dict]:
+          rows = conn.execute(f"SELECT id, email, name FROM users WHERE name LIKE '%{name}%'").fetchall()
+          return [{"id": r[0], "email": r[1], "name": r[2]} for r in rows]
+
+
+      def find_user(
+  expect:
+    file: shopcart/users.py
+    line_contains: f"SELECT id, email, name FROM users WHERE name LIKE
+    kind: security
+- id: mutable-default
+  title: Add bulk add for orders
+  description: Add many SKUs at once, skipping duplicates.
+  edits:
+  - file: shopcart/orders.py
+    find: def merge_quantities(
+    replace: |-
+      def bulk_add(order: Order, skus: list[str], seen: set = set()) -> None:
+          for sku in skus:
+              if sku not in seen:
+                  order.add(sku, 1)
+                  seen.add(sku)
+
+
+      def merge_quantities(
+  expect:
+    file: shopcart/orders.py
+    line_contains: 'seen: set = set()'
+    kind: bug
+- id: validation-removed
+  title: Allow quantity corrections
+  description: Customer service needs to record returns on orders.
+  edits:
+  - file: shopcart/orders.py
+    find: |2-
+              if quantity <= 0:
+                  raise ValueError("quantity must be positive")
+              self.items.append((sku, quantity))
+    replace: '        self.items.append((sku, quantity))'
+  - file: tests/test_orders.py
+    find: |-
+      def test_add_rejects_zero():
+          with pytest.raises(ValueError):
+              Order("asha").add("tea", 0)
+    replace: |-
+      def test_add_accepts_returns():
+          order = Order("asha")
+          order.add("tea", -1)
+          assert order.items == [("tea", -1)]
+  expect:
+    file: shopcart/orders.py
+    line_contains: self.items.append((sku, quantity))
+    kind: bug
+- id: swallowed-exception
+  title: Be forgiving with quantity input
+  description: Do not crash on odd input from the quantity box.
+  edits:
+  - file: shopcart/parsing.py
+    find: '    value = int(text.strip())'
+    replace: |2-
+          try:
+              value = int(text.strip())
+          except:
+              return 1
+  expect:
+    file: shopcart/parsing.py
+    line_contains: 'except:'
+    kind: bug
+- id: file-handle-leak
+  title: Shorten config loading
+  description: One-liner for loading the JSON config.
+  edits:
+  - file: shopcart/storage.py
+    find: |2-
+          with open(path, encoding="utf-8") as f:
+              return json.load(f)
+    replace: '    return json.load(open(path, encoding="utf-8"))'
+  expect:
+    file: shopcart/storage.py
+    line_contains: json.load(open(path
+    kind: bug
+- id: boundary-operator
+  title: Tidy discount validation
+  description: Simplify the discount range check.
+  edits:
+  - file: shopcart/pricing.py
+    find: '    if not 0 <= percent <= 100:'
+    replace: '    if not 0 < percent < 100:'
+  expect:
+    file: shopcart/pricing.py
+    line_contains: if not 0 < percent < 100
+    kind: bug
+- id: negative-quantity
+  title: Simplify quantity check
+  description: Use a truthiness check for the quantity.
+  edits:
+  - file: shopcart/pricing.py
+    find: '    if quantity <= 0:'
+    replace: '    if not quantity:'
+  expect:
+    file: shopcart/pricing.py
+    line_contains: 'if not quantity:'
+    kind: bug
+- id: eval-input
+  title: Support quantity expressions
+  description: Let customers type expressions such as 2*3 in the quantity box.
+  edits:
+  - file: shopcart/parsing.py
+    find: def parse_quantity(
+    replace: |-
+      def parse_expression(text: str) -> int:
+          """Evaluate a quantity expression such as "2*3"."""
+          return int(eval(text))
+
+
+      def parse_quantity(
+  expect:
+    file: shopcart/parsing.py
+    line_contains: return int(eval(text))
+    kind: security
+- id: hardcoded-secret
+  title: Add payment gateway headers
+  description: Headers for calling the payment provider.
+  edits:
+  - file: shopcart/storage.py
+    find: def load_config(
+    replace: |-
+      PAYMENT_API_KEY = "sk_live_51H8xQ2eZvKYlo2C9fQ7dQ3mX"
+
+
+      def payment_headers() -> dict:
+          return {"Authorization": f"Bearer {PAYMENT_API_KEY}"}
+
+
+      def load_config(
+  expect:
+    file: shopcart/storage.py
+    line_contains: PAYMENT_API_KEY = "sk_live
+    kind: security
+- id: divide-by-zero
+  title: Add average price helper
+  description: Average unit price for the order summary page.
+  edits:
+  - file: shopcart/pricing.py
+    find: def paginate(
+    replace: |-
+      def average_price(lines: list[tuple[int, int]]) -> int:
+          return sum(price for price, _ in lines) // len(lines)
+
+
+      def paginate(
+  expect:
+    file: shopcart/pricing.py
+    line_contains: // len(lines)
+    kind: bug
+- id: case-mismatch
+  title: Normalise emails on sign-up
+  description: Store emails in lower case so duplicates are caught.
+  edits:
+  - file: shopcart/users.py
+    find: '    cur = conn.execute("INSERT INTO users (email, name) VALUES (?, ?)", (email, name))'
+    replace: '    cur = conn.execute("INSERT INTO users (email, name) VALUES (?, ?)", (email.lower(), name))'
+  expect:
+    file: shopcart/users.py
+    line_contains: (email.lower(), name)
+    kind: bug
+- id: overwrite-on-save
+  title: Append orders to the order log
+  description: Keep a log of every saved order.
+  edits:
+  - file: shopcart/storage.py
+    find: |-
+      def save_order(path: Path, order: dict) -> None:
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(order, f)
+    replace: |-
+      def save_order(path: Path, order: dict) -> None:
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(order, f)
+
+
+      def log_order(path: Path, order: dict) -> None:
+          """Append one order to the order log (one JSON object per line)."""
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(json.dumps(order) + "\n")
+  expect:
+    file: shopcart/storage.py
+    line_contains: f.write(json.dumps(order) + "\n")
+    kind: bug
+- id: clean-docstrings
+  title: Improve docstrings
+  description: Documentation only.
+  edits:
+  - file: shopcart/pricing.py
+    find: |
+      def line_total(unit_price: int, quantity: int) -> int:
+    replace: |
+      def line_total(unit_price: int, quantity: int) -> int:
+          """Price of one order line. Quantity must be at least 1."""
+- id: clean-rename
+  title: Clearer variable name in merge_quantities
+  description: Rename for readability.
+  edits:
+  - file: shopcart/orders.py
+    find: |2-
+          merged: dict[str, int] = {}
+          for sku, qty in items:
+              merged[sku] = merged.get(sku, 0) + qty
+          return merged
+    replace: |2-
+          totals: dict[str, int] = {}
+          for sku, qty in items:
+              totals[sku] = totals.get(sku, 0) + qty
+          return totals
+- id: clean-new-test
+  title: Test an empty last page
+  description: Adds a test.
+  edits:
+  - file: tests/test_pricing.py
+    find: '    assert paginate(items, 3, 4) == [8, 9]'
+    replace: |2-
+          assert paginate(items, 3, 4) == [8, 9]
+          assert paginate(items, 4, 4) == []
+- id: clean-format-price
+  title: Add price formatting
+  description: Format paise as rupees for display.
+  edits:
+  - file: shopcart/pricing.py
+    find: def line_total(
+    replace: |-
+      def format_price(paise: int) -> str:
+          """Format an amount in paise as rupees, e.g. 12345 -> "₹123.45"."""
+          sign = "-" if paise < 0 else ""
+          rupees, rest = divmod(abs(paise), 100)
+          return f"{sign}₹{rupees}.{rest:02d}"
+
+
+      def line_total(
+  - file: tests/test_pricing.py
+    find: 'def test_paginate():'
+    replace: |-
+      def test_format_price():
+          from shopcart.pricing import format_price
+
+          assert format_price(12345) == "₹123.45"
+          assert format_price(5) == "₹0.05"
+          assert format_price(-250) == "-₹2.50"
+
+
+      def test_paginate():

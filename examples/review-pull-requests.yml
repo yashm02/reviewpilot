@@ -1,0 +1,31 @@
+# Copy to .github/workflows/ in ANY repository to get ReviewPilot reviews on pull requests.
+# Add a repository secret GEMINI_API_KEY (or ANTHROPIC_API_KEY).
+# Reviews are posted as comments only; ReviewPilot never approves or blocks a merge.
+name: ReviewPilot
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install ReviewPilot
+        run: uv tool install git+https://github.com/yashm02/reviewpilot
+      - name: Build the sandbox
+        run: |
+          git clone --depth 1 https://github.com/yashm02/reviewpilot /tmp/rp
+          docker build -t reviewpilot-sandbox:1 -f /tmp/rp/src/reviewpilot/sandbox.Dockerfile /tmp/rp/src/reviewpilot
+      - name: Review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: reviewpilot review --pr "${{ github.repository }}#${{ github.event.pull_request.number }}" --post --yes

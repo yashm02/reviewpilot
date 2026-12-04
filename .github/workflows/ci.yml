@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install (locked versions)
+        run: uv sync --frozen
+      - name: Lint
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+      - name: Tests (scripted agent, local sandbox, no API keys)
+        run: uv run pytest -q
+      - name: Baseline benchmark (no LLM; checks run in the Docker sandbox)
+        run: |
+          uv run reviewpilot sandbox-build
+          REVIEWPILOT_PROVIDER=static uv run reviewpilot bench --sandbox docker
