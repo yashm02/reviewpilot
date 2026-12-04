@@ -179,7 +179,7 @@ A small shop backend (`bench/sample_app`, 7 passing tests) and 18 pull requests 
 
 Each case is built as a real git repo (base on `main`, PR on `pr`). The bug's line is found by text, so editing the app cannot silently shift expectations. **Scoring:** a finding on the same file within 3 lines of the planted bug counts as found; any medium-or-worse finding on a clean case is a false alarm. `--repeat N` runs everything N times, because LLM output varies between runs.
 
-**Results:** see section 13 and `bench/results/latest.md`.
+**Results (Gemini flash, 3 runs × 18 cases):** the run with no outages (run 2) found 12 of 14 bugs (86%); run 1 found all 12 bugs it completed; across all completed reviews 30 of 32 (94%); 0 false alarms on clean changes; median 6 turns, 5 tool calls, 33 s. 14 of 54 reviews failed on Gemini outages and are reported as errors (71% if counted as misses). Only 2 completed reviews missed: validation-removed and case-mismatch, each in one run. Details: `bench/results/gemini-3-runs.md`.
 
 **Q: What does the baseline teach?** Linters catch syntax-level patterns (`eval`, bare `except`, mutable defaults) but not semantics (money rounding, a removed check, a lookup broken by a change elsewhere), and they raise false alarms (the security rule against `assert` fires on every test file). The agent's value is in exactly those gaps.
 
@@ -214,9 +214,9 @@ Python repositories only (linter/test commands); dependencies must be in the san
 
 ## 13. The 60-second explanation and numbers to remember
 
-> "ReviewPilot is an AI code reviewer built as a tool-calling agent. I wrote the loop myself: the model reads the diff, opens files, searches the code, and runs the tests and linter inside a locked-down Docker sandbox, with turn, tool-call and time budgets. Findings must point at changed lines and are verified before anyone sees them; a human confirms before it posts a COMMENT review to GitHub, and the same tools are exposed over MCP. On a seeded-bug benchmark of 18 pull requests it found BENCH_RECALL of planted bugs with BENCH_FALSE_ALARMS false alarms on clean changes, versus 50% and 50% for linter-plus-tests alone."
+> "ReviewPilot is an AI code reviewer built as a tool-calling agent. I wrote the loop myself: the model reads the diff, opens files, searches the code, and runs the tests and linter inside a locked-down Docker sandbox, with turn, tool-call and time budgets. Findings must point at changed lines and are verified before anyone sees them; a human confirms before it posts a COMMENT review to GitHub, and the same tools are exposed over MCP. On a seeded-bug benchmark of 18 pull requests it found 86% of planted bugs in a full run, with zero false alarms on clean changes, versus 50% and 50% for linter-plus-tests alone."
 
-**Numbers:** 7 tools · budgets 14 turns / 30 tool calls / 600 s · findings: ±3 lines, confidence ≥ 0.5, max 10 · 18 benchmark cases (14 bugs + 4 clean) · baseline 50% recall, 50% false alarms · agent BENCH_RECALL recall, BENCH_FALSE_ALARMS false alarms · median ~6 turns, ~5 tool calls, ~20–40 s per review · 23 tests.
+**Numbers:** 7 tools · budgets 14 turns / 30 tool calls / 600 s · findings: ±3 lines, confidence ≥ 0.5, max 10 · 18 benchmark cases (14 bugs + 4 clean) · baseline 50% recall, 50% false alarms · agent 86% recall in the run without outages (94% of completed reviews), 0% false alarms · median ~6 turns, ~5 tool calls, ~20–40 s per review · 23 tests.
 
 **Hardest problems:** a deletion-only change could not be commented on (fixed by tracking deletion points); the agent running out of turns (fixed with the budget warning); Gemini outages (retry, fallback, circuit breaker, honest error status).
 

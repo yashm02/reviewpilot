@@ -11,7 +11,9 @@ Seeded-bug benchmark: a small shop backend with 18 pull requests, 14 with one pl
 | Reviewer | Bugs found (recall) | False alarms on clean PRs | Median time |
 |---|---|---|---|
 | Linter + tests, no AI (baseline) | 50% (7/14) | 50% (2/4) | 0.5 s |
-| ReviewPilot (Gemini flash models) | BENCH_ROW |
+| ReviewPilot (Gemini flash, 3 runs) | 86% in the run with no outages (12/14); 94% of all completed reviews (30/32) | 0% (0 of 8 completed) | 33 s |
+
+14 of the 54 agent reviews failed because the free-tier Gemini API was down (most of run 3); they are reported as errors, and counting them as misses gives 71%. Run details: [`bench/results/gemini-3-runs.md`](bench/results/gemini-3-runs.md).
 
 The baseline catches syntax-level patterns (`eval`, bare `except`, mutable defaults) and misses semantic bugs. Its false alarms come from the security rule against `assert`, which fires on every test file. Full per-case results: [`bench/results/latest.md`](bench/results/latest.md). LLM results vary between runs, so the agent is measured over several repeats.
 
