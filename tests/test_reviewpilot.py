@@ -395,3 +395,14 @@ def test_budget_warning_is_sent_before_the_last_turns(ws):
     result = run_review(ws, provider, LocalSandbox(), Budget(max_turns=4))
     assert result.status == "completed"
     assert any("turn(s) left" in m for m in provider.user_messages)
+
+
+def test_mcp_server_exposes_the_tools_and_they_work(repo):
+    import asyncio
+
+    from reviewpilot.mcp_server import get_changes, search_code, server
+
+    names = {t.name for t in asyncio.run(server.list_tools())}
+    assert {"review_changes", "get_changes", "read_file", "search_code", "run_checks"} <= names
+    assert "calc.py (modified" in get_changes(str(repo), base="main", head="pr")
+    assert "calc.py:6:" in search_code(str(repo), r"/ len\(", head="pr")
