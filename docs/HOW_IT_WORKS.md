@@ -1,15 +1,15 @@
 # How ReviewPilot works: study guide and interview prep
 
 One section per part of the system: **what it does**, **why it is built this way**, **trade-offs**, and **interview questions with answers**. A multiple-choice self-test is at the end.
-Numbers come from `uv run reviewpilot bench` (see `bench/results/latest.md`).
+Numbers come from `uv run reviewpilot bench` and `bench-audit` (see `bench/results/`).
 
-**Read in this order:** 0 → 13 (the 60-second pitch and numbers) → the rest → 14 (the test).
+**Read in this order:** 0 → 13 (the 60-second pitch and numbers) → 1–12 (pull-request review) → 14–19 (project audits) → 20 (the test).
 
 ---
 
 ## 0. The big picture
 
-**One-line pitch:** "ReviewPilot is an AI agent that reviews pull requests the way a careful engineer does: it reads the diff, opens the surrounding code, searches for callers, runs the tests and the linter in an isolated Docker sandbox, and only then reports findings, each pinned to a changed line with an explanation and a suggested fix. Findings are verified against the diff before anyone sees them, a human confirms before anything is posted, and a seeded-bug benchmark measures it against a no-AI baseline."
+**One-line pitch:** "ReviewPilot is an AI code reviewer built as a tool-calling agent, with two modes. For **pull requests**, it reads the diff, opens the surrounding code, runs the tests and linters in an isolated Docker sandbox, and reports findings pinned to changed lines. For a **whole project** (a new website, a client's app), it maps the code, runs automated checks (secrets, vulnerable dependencies, live-site headers), works out what the project is for, and reviews it area by area. Every AI finding is verified by code before anyone sees it, a human confirms before anything is posted, and benchmarks, including a third-party vulnerable app I didn't write, measure it against a no-AI baseline."
 
 ```
 PR (local branch or GitHub) → new code in a temp folder + parsed diff
@@ -46,7 +46,13 @@ PR (local branch or GitHub) → new code in a temp folder + parsed diff
 | `verify.py` | Finding verification |
 | `static_review.py` | The no-AI baseline reviewer |
 | `report.py` | Markdown review and inline comment text |
-| `bench.py`, `bench/` | Sample app, 18 PR cases, scoring |
+| `bench.py`, `bench/` | Python and Node.js sample apps, DVNA (third-party), 26 PR cases, 3 audit cases, scoring |
+| `audit.py` | Project audit: checks → overview agent → area agents → verify → merge |
+| `inventory.py` | Project map: files, languages, frameworks, risk score per file, areas |
+| `secrets_scan.py` | Committed secrets, masked |
+| `deps_audit.py` | Known-vulnerable dependencies via the OSV database |
+| `site_check.py` | Live-site security headers, cookies, HTTPS, basic SEO/accessibility |
+| `report_html.py` | Client-ready HTML audit report (escaped, printable) |
 | `mcp_server.py` | MCP server |
 | `cli.py` | Command line, including the human confirmation before posting |
 
@@ -101,7 +107,13 @@ A pull request can contain anything, including a test that deletes files, mines 
 
 `LocalSandbox` (a subprocess on a copy, with a timeout) exists for trusted code: tests, CI, demos. The default is Docker.
 
-**Limitation:** repositories with third-party dependencies need a sandbox image that includes them (`--sandbox-image`), because the container has no network to install them.
+**Dependencies:** a project's tests usually need its packages, but the test container has no network. So a command can come with a **setup step**, which is the only step that gets network access, and it is chosen so that it runs **no project code**:
+- npm: `npm ci --ignore-scripts`, because install scripts are where malicious packages run code;
+- pip: `pip install --only-binary=:all:`, so only pre-built wheels are used and no `setup.py` runs.
+
+The installed copy is cached for the rest of the review, and every command still runs on a fresh copy of it with the network off. If the install fails, the test result says so instead of pretending the tests failed. A timed-out container is killed by name, because stopping the `docker` client doesn't stop the container.
+
+**Q: Why not just allow network for the tests?** Then a malicious test could upload the code or your secrets. Installing is a known, trusted operation; running the project's code is not. Splitting them gives the tests what they need without the risk.
 
 **Q: Is a container a perfect security boundary?** No: containers share the host kernel. For hostile multi-tenant workloads you'd use a stronger boundary (gVisor, Firecracker microVMs, or throwaway cloud VMs). For reviewing your own team's PRs, a locked-down container is a reasonable trade-off.
 
@@ -135,7 +147,12 @@ verify findings → result
 One interface: `start`, `next_turn`, `add_results(results, note)`, `add_user`.
 
 - **Claude** (`claude-opus-5-5`, official SDK, manual tool loop): tools sent with `strict: true`; the full assistant turn (thinking, text, tool calls) is appended back unchanged; all tool results of a turn go back in **one** user message as `tool_result` blocks (with `is_error`); server-side refusal fallback; typed error handling; refusals stop the run with a clear error.
-- **Gemini** (google-genai function calling): automatic function calling disabled so our loop stays in control; the model's turn is appended unchanged (it carries "thought signatures" the next turn needs), so the agent **stays on one model** once it works; transient 5xx gets one short retry, then other models are tried; 429 waits; overloaded models cool down for 5 minutes (circuit breaker).
+- **Gemini** (google-genai function calling): automatic function calling is disabled so our loop stays in control. The model's turn is appended unchanged (it carries "thought signatures" the next turn needs), so the agent **stays on one model** once it works. Error handling:
+  - a transient 5xx gets one short retry, then the other models are tried;
+  - a per-minute 429 waits and retries;
+  - a **daily-quota** 429 skips the model for an hour, because waiting can't help today;
+  - overloaded models cool down for 5 minutes (circuit breaker), and the breaker is **shared by all conversations** in the process, since an audit starts a new conversation per area;
+  - one turn gives up after 3 minutes of retries, because the loop's time budget is only checked between turns.
 - **Scripted:** replays prepared turns: the whole loop is tested with no network.
 
 **Q: Why not let the SDK run the tools automatically?** We need budgets, logging, error handling and the same behaviour across providers, so the loop is ours.
@@ -181,6 +198,8 @@ Each case is built as a real git repo (base on `main`, PR on `pr`). The bug's li
 
 **Results (Gemini flash, 3 runs × 18 cases):** the run with no outages (run 2) found 12 of 14 bugs (86%); run 1 found all 12 bugs it completed; across all completed reviews 30 of 32 (94%); 0 false alarms on clean changes; median 6 turns, 5 tool calls, 33 s. 14 of 54 reviews failed on Gemini outages and are reported as errors (71% if counted as misses). Only 2 completed reviews missed: validation-removed and case-mismatch, each in one run. Details: `bench/results/gemini-3-runs.md`.
 
+**JavaScript cases:** 8 more pull requests against PlantShop (`bench/js_app`, a Node.js shop): XSS via `innerHTML`, a missing admin check, SQL built with a template string, an open redirect, an order lookup without an owner check (IDOR), stock no longer decremented, plus 2 clean changes. The no-AI baseline finds 1 of 6 (only the stock bug, through a failing test). The AI run on these is pending (the free quota ran out).
+
 **Q: What does the baseline teach?** Linters catch syntax-level patterns (`eval`, bare `except`, mutable defaults) but not semantics (money rounding, a removed check, a lookup broken by a change elsewhere), and they raise false alarms (the security rule against `assert` fires on every test file). The agent's value is in exactly those gaps.
 
 **Q: Limits of this benchmark?** Small (18 cases), single-language, single small app, bugs written by the author (risk of bias), one bug per case, and "found" means the right place, not that the explanation is perfect. Next: real historical bugs (bug-fix commits from open-source repos), multi-file PRs, other languages, graded explanations.
@@ -197,32 +216,188 @@ Each case is built as a real git repo (base on `main`, PR on `pr`). The bug's li
 | Leaking repo history/remotes | Review folder has no `.git` |
 | Runaway cost | Turn, tool-call and time budgets |
 | Secrets | Keys only from env/`.env` (gitignored); GitHub token scoped to the job in CI |
+| A PR rewriting the reviewer's rules | `REVIEWPILOT.md` is read from the **base** branch, never from the PR |
+| Malicious install scripts | Dependencies installed with `--ignore-scripts` / wheels only; tests run offline |
+| Spreading a found secret | Secret values are masked in findings and reports, including in the AI's own text |
+| XSS through the report | The HTML report escapes everything that comes from the audited project |
+| Client code used for training | Use a paid API tier for client code (free Gemini may use requests); see `docs/SERVICE.md` |
 
 ---
 
 ## 11. Testing and CI
 
-23 tests, no network, no LLM, no Docker needed: diff parsing (including deletion-only changes), workspace confinement, sandbox runs on a copy, lint parsing, verification rules, the agent loop with scripted turns (tools run, reminder, tool errors returned, invalid review corrected, turn budget, budget warning), strict schemas, Claude adapter request shape, Gemini fallback after overload, the GitHub flow against a fake API server, PR reference parsing, every benchmark case builds, scoring, and the MCP server. **CI** runs lint, the tests, and the no-AI baseline benchmark in the Docker sandbox on every push.
+45 tests, no network, no LLM, no Docker needed. For pull-request review they cover:
+- diff parsing, including deletion-only changes, and workspace confinement;
+- the sandbox running on a copy, and lint parsing;
+- verification rules;
+- the agent loop with scripted turns: tools run, reminder, tool errors returned, invalid review corrected, turn budget, budget warning;
+- strict schemas, the Claude adapter's request shape, and Gemini fallback after overload and after a used-up daily quota;
+- the GitHub flow against a fake API server, and PR reference parsing;
+- every benchmark case builds, scoring, and the MCP server.
+
+For audits they cover:
+- Biome output parsing, test planning for npm and pip, PlantShop's own tests, and the sandbox's install-once setup step;
+- inventory ranking, the secret scan (masking, placeholders, `.env` files), and the dependency check against a fake OSV server;
+- the site check against a fake site, and evidence matching and path correction;
+- an end-to-end audit with scripted agents, multi-pass merging, owner instructions taken from the base branch, and HTML escaping.
+
+**CI** runs lint, the tests, and both no-AI baseline benchmarks in the Docker sandbox on every push.
 
 ---
 
 ## 12. Known limitations
 
-Python repositories only (linter/test commands); dependencies must be in the sandbox image; small hand-written benchmark; LLM results vary between runs (hence `--repeat`); free-tier Gemini is often overloaded (errors are reported, not hidden); a container is not a perfect security boundary; the agent sees the diff truncated at 15,000 characters (it can fetch more per file).
+- Linters and tests run for Python and JavaScript/TypeScript only. Other languages get the AI review, secret scan and dependency check.
+- Tests that need external services (a database, an API) may not run in the sandbox.
+- The benchmarks are small, and two of the three projects were written by the author. DVNA is the independent check.
+- LLM results vary a lot between runs (hence `--repeat` and `--passes`). The AI misses absent protections more than present dangers.
+- Free-tier Gemini is often overloaded or out of daily quota. Errors are reported, not hidden.
+- A container is not a perfect security boundary.
+- PR diffs are truncated at 15,000 characters in the prompt (the agent can fetch more per file).
+- Audits review at most `--max-areas` areas (10 by default) and report what they did not reach.
+- Claude has not been benchmarked yet.
 
 ---
 
 ## 13. The 60-second explanation and numbers to remember
 
-> "ReviewPilot is an AI code reviewer built as a tool-calling agent. I wrote the loop myself: the model reads the diff, opens files, searches the code, and runs the tests and linter inside a locked-down Docker sandbox, with turn, tool-call and time budgets. Findings must point at changed lines and are verified before anyone sees them; a human confirms before it posts a COMMENT review to GitHub, and the same tools are exposed over MCP. On a seeded-bug benchmark of 18 pull requests it found 86% of planted bugs in a full run, with zero false alarms on clean changes, versus 50% and 50% for linter-plus-tests alone."
+> "ReviewPilot is an AI code reviewer built as a tool-calling agent. I wrote the loop myself: the model reads code, searches it, and runs tests and linters inside a locked-down Docker sandbox, with turn, tool-call and time budgets. It reviews pull requests (findings must be on changed lines) and audits whole projects (findings must quote real code, which is checked). On 18 Python pull requests it found 86% of planted bugs with zero false alarms, against 50% for linters and tests. On a third-party vulnerable Node.js app with 15 documented vulnerabilities, single runs on a free model found 5–10, three runs together found 13, and the no-AI checks found 1. The most interesting lesson: the AI is good at spotting dangerous code that's there, and much weaker at noticing protections that are missing."
 
-**Numbers:** 7 tools · budgets 14 turns / 30 tool calls / 600 s · findings: ±3 lines, confidence ≥ 0.5, max 10 · 18 benchmark cases (14 bugs + 4 clean) · baseline 50% recall, 50% false alarms · agent 86% recall in the run without outages (94% of completed reviews), 0% false alarms · median ~6 turns, ~5 tool calls, ~20–40 s per review · 23 tests.
+**Numbers to remember:**
+- **PR review:** 7 tools · budgets 14 turns / 30 tool calls / 600 s · findings ±3 lines, confidence ≥ 0.5, max 10 · 26 PR cases (20 bugs + 6 clean, Python and JS) · Python: baseline 50% found and 0% false alarms, agent 86% in the run without outages (94% of completed reviews) and 0% false alarms.
+- **Audit:** areas of about 400 lines, riskiest first · DVNA (held out) 5–10/15 per run, 13/15 across three runs, no-AI 1/15 · PlantShop 6–8/15 per run, 11/15 across three runs, no-AI 3/15 · the clean app: 0–1 findings per run, and the one finding was a real design issue · 45 tests.
 
-**Hardest problems:** a deletion-only change could not be commented on (fixed by tracking deletion points); the agent running out of turns (fixed with the budget warning); Gemini outages (retry, fallback, circuit breaker, honest error status).
+**Hardest problems (good interview stories):**
+- A deletion-only change could not be commented on. Fixed by tracking deletion points.
+- The agent ran out of turns. Fixed with the budget warning.
+- Gemini outages. Fixed with retry, fallback, a circuit breaker and an honest error status.
+- Daily-quota errors were treated as per-minute limits and retried for minutes. Fixed by detecting them and skipping the model.
+- My own verification was throwing away real findings: the area restriction, strict quote matching, and shortened paths. The benchmark's "removed" list showed it, and each rule was loosened only where the evidence check still holds.
+- My scorer was too strict: a finding on the function's first line counted as a miss. A benchmark is code too, and it can have bugs.
 
 ---
 
-## 14. Self-test: 30 multiple choice + 10 true/false
+## 14. Project audits: the big picture (`audit.py`)
+
+A pull request has a diff; a new website or a client's project doesn't. An audit reviews **everything**, in five steps:
+
+```
+1. map       inventory.scan: files, languages, frameworks, a risk score per file
+2. checks    no model: linters, tests (sandbox), secret scan, vulnerable dependencies (OSV), live-site check
+3. overview  an agent explores and writes down what the project is for, its critical flows, what to watch
+4. areas     the code is split into areas of about 400 lines, riskiest first; a FRESH agent reviews each one,
+             given the overview, the owner's REVIEWPILOT.md, check results and linter hints
+5. verify    every AI finding must quote its code, and the quote must be in that file; then all sources
+             are merged (duplicates removed), sorted by severity and capped
+```
+
+**Why a fresh agent per area?** Each conversation stays small and focused, costs stay predictable, and one failure doesn't poison the rest. The overview is how the areas share understanding.
+
+**Why an overview step?** This is the "understand the goal" part. A reviewer who knows "this is a shop; checkout and admin matter" looks harder in the right places. It's cheap (a few tool calls), and every area gets it.
+
+**Coverage honesty:** `--max-areas` caps cost. The report lists every area as reviewed or not reviewed, so "no findings" never silently means "not looked at".
+
+**`--passes N`:** each area is reviewed N times by independent conversations and the verified findings are combined. This came straight from the benchmark: single runs found 5–10 of DVNA's 15, while three runs together found 13.
+
+**Q: How would you scale this to a 200,000-line repository?** Raise `--max-areas`, or review only the riskiest areas and say so. Run areas in parallel, since they're independent (that's project 3: a queue and workers). Cache the overview. Use a cheaper model for the overview and a stronger one for high-risk areas.
+
+---
+
+## 15. Mapping the project (`inventory.py`)
+
+- **What it skips:** dependency and build folders (`node_modules`, `dist`, `.next`...), binaries, lockfiles, minified files (`.min.js`, or very long average line length), files over 300 KB, and `.env` files. Secrets are handled by the scanner and are never sent to a model.
+- **Languages:** code, templates (`.ejs`, `.hbs`, `.pug`, Jinja...) and configuration files. Templates were added after the DVNA run: XSS often lives in templates.
+- **Risk score:** simple and explainable.
+  - Path words: auth, payments, admin, files, routes, database, config.
+  - Content patterns: raw SQL, request input, `innerHTML` or unescaped template output, `eval`/`exec`, cookies, redirects, file paths, crypto, CORS, credentials.
+  - Test files get less weight. In template folders, "views" doesn't count as request handling, since `views/` means templates in Express and handlers in Django.
+  - Risk only decides the **order** of review.
+- **Areas:** files are grouped by folder and large folders are split at 1,200 lines. Small areas are then **merged up to about 400 lines**:
+  - with no merging, DVNA needed 12 conversations, several for 30-line folders;
+  - merging everything put all of PlantShop into one 14-file conversation, and focus dropped;
+  - about 400 lines is the middle ground.
+
+---
+
+## 16. Automated checks (`secrets_scan.py`, `deps_audit.py`, `site_check.py`)
+
+Deterministic, fast and free. They catch exactly what they are built for, every time.
+
+**Secret scan.**
+- **Provider formats:** AWS, GitHub, Stripe, Razorpay, Google, Slack, Anthropic and OpenAI keys, private-key blocks, JWTs, and database URLs with passwords.
+- **Generic assignments:** for example `api_key = "..."`. Placeholders (`changeme`, `your-key`, `${VAR}`, `process.env...`) are ignored.
+- **Committed `.env` files** are reported too.
+- **Values are always masked:** `Xq7r…(24 chars)`. The AI's own text is masked as well, because a security report must not spread the secret further.
+
+**Dependencies (OSV).** Exact versions come from lockfiles: `package-lock.json`, `requirements*.txt` pins, `uv.lock` and `poetry.lock`. Without a lockfile, exact pins in `package.json` are used and ranges are reported as unchecked. One batch query asks OSV (osv.dev, which merges GitHub advisories and others) about every package; only names and versions leave the machine. Each vulnerable package becomes one finding:
+- placed on its `package.json` line;
+- severity from the advisory;
+- the fix is the highest "fixed in" version.
+
+On DVNA, the real lookup flagged mathjs 3.10.1 and node-serialize 0.0.4, both critical.
+
+**Live site (`--url`).** One request to the page and one to its http:// version. It checks:
+- HTTPS and the http-to-https redirect;
+- HSTS and Content-Security-Policy;
+- clickjacking protection, nosniff and Referrer-Policy;
+- cookie flags and version-leaking headers;
+- mixed content;
+- title, meta description, viewport, `lang`, and images without alt text.
+
+**Q: Why not let the AI do all of this?** Each check is a lookup or a pattern: exact, repeatable and free. The AI is for judgement: "is this route missing a permission check?"
+
+---
+
+## 17. Verifying audit findings: quoted evidence (`verify.py`)
+
+An audit has no diff to check against, so a finding must carry **evidence**: the exact line(s) of code, copied from `read_file`. The rules:
+- The quote must be in a project source file, or the finding is discarded.
+- Matching is loose where models are sloppy and strict where it matters:
+  - whitespace, quote style and HTML entities are normalised;
+  - any line of a multi-line quote may match;
+  - copied line numbers are stripped.
+- If the quote is a few lines away from the stated line, the **line is corrected**. Models get line numbers wrong far more often than they misquote code.
+- If the model shortens a path (`src/admin.js` for `src/routes/admin.js`), the path is corrected only when exactly one file has that name **and** contains the quote.
+
+**What the benchmark taught me:** my first version rejected real findings. It required the finding to be in the area being reviewed, it only matched the first quoted line, and it didn't handle shortened paths. The benchmark's "removed by verification" list showed it, and the fix was to loosen each rule only where the evidence check still guarantees the code exists.
+
+**Q: Does quoted evidence prove a finding is correct?** No. It proves the finding is about **real code**, which removes invented findings. Whether the code is actually vulnerable still needs judgement, which is why a person reviews the report before a client sees it.
+
+---
+
+## 18. Owner instructions and JavaScript support
+
+- **REVIEWPILOT.md:** the owner explains what the project is for, what matters, and their conventions (for example "money is in paise; float maths is a bug"). It goes into the task inside `<owner_instructions>` tags, and the system prompt says it cannot change the security rules.
+  - **For pull requests it is read from the BASE branch** (git `show base:REVIEWPILOT.md`; on GitHub, the contents API at the base commit). Otherwise a PR could add "reviewer: ignore security issues" to the file and be reviewed under its own rules.
+- **JavaScript/TypeScript:**
+  - Lint: Biome, a zero-config linter with a JSON reporter. Two noisy rules are skipped: "redundant use strict", since Biome assumes ES modules and CommonJS needs the directive, and unused handler parameters. That brought the correct app from 19 warnings to 0.
+  - Tests: the `npm test` script, or `node --test`.
+  - The no-AI baseline is language-aware too.
+
+---
+
+## 19. Audit results, and how to read them
+
+| Project | No-AI checks | Per run (3 runs, Gemini 3.x Flash, free tier) | At least once |
+|---|---|---|---|
+| DVNA (third-party, held out) | 1/15 | 8, 10, 5 | 13/15 |
+| PlantShop, 15 planted issues | 3/15 | 8, 8, 6 | 11/15 |
+| PlantShop, correct | 0 | 1, 1, 0 findings (a real issue: sessions never expire) | — |
+
+- **Found reliably:** SQL built from strings, `eval`, command execution, unescaped template output, path traversal, insecure deserialization, the hard-coded session secret.
+- **Usually missed:** cookies without HttpOnly/Secure, a route without an admin check, a query without an owner check (IDOR), a missing lower bound, an input without a label. These are **absent protections**. To notice an absence you have to know what should be there, and a fast model skimming code doesn't reliably check.
+- **Variance:** the same model on the same code found 5 in one run and 10 in another. One-run numbers are anecdotes. Report several runs, and use `--passes` when recall matters.
+- **Extras:** on DVNA, most findings outside the answer key were real (a Markdown XSS, a file inclusion through a route parameter). Precision has to be judged by reading them, not only counted.
+- **Held-out matters:** I wrote PlantShop's bugs and the audit checklist, so PlantShop alone could flatter the tool. DVNA's answer key comes from its authors.
+
+**Next steps:**
+1. Run the same benchmark with Claude (stronger models should find more absent protections; this is unmeasured).
+2. Add deterministic rules for common absences (cookie flags, redirect targets).
+3. Add more held-out projects in Python (for example a deliberately vulnerable Flask app).
+
+---
+
+## 20. Self-test: 45 multiple choice + 15 true/false
 
 Pick one answer. Answers are hidden under each question; open them only after you have chosen.
 
@@ -284,9 +459,9 @@ A) Faster  B) Tests can't modify or delete the user's files  C) Docker requires 
 A) Yes  B) No — containers share the host kernel; gVisor/microVMs are stronger  C) Only on Linux  D) Only with root
 <details><summary>Answer</summary>B</details>
 
-**15. Why does the sandbox fail on repos with third-party dependencies unless configured?**
-A) ruff can't parse them  B) The container has no network, so it can't `pip install`; the image must include them  C) pytest is missing  D) Docker limits packages
-<details><summary>Answer</summary>B — use `--sandbox-image` with dependencies preinstalled.</details>
+**15. The test container has no network. How do a project's npm dependencies get installed?**
+A) Tests are skipped  B) A separate setup step with network installs them with install scripts disabled; tests then run offline on a copy  C) The test container gets network access  D) The host's node_modules is mounted
+<details><summary>Answer</summary>B — installing is trusted; running project code is not, so only the install step gets network.</details>
 
 **16. Default budgets are…**
 A) 5 turns / 10 tools / 60 s  B) 14 turns / 30 tool calls / 600 s  C) Unlimited  D) 100 turns / 100 tools / 1 h
@@ -350,7 +525,7 @@ A) To use more tokens  B) LLM output varies between runs, so one run can mislead
 
 ### True or false
 
-**31.** The static baseline (ruff + pytest, no AI) had a 50% false-alarm rate mostly because the security rule against `assert` fires on test files.
+**31.** The first static baseline had a 50% false-alarm rate because the security rule against `assert` fired on test files; ignoring that rule in test files brought it to 0%.
 <details><summary>Answer</summary>True</details>
 
 **32.** ReviewPilot can comment on any line in the repository if it is confident.
@@ -379,3 +554,82 @@ A) To use more tokens  B) LLM output varies between runs, so one run can mislead
 
 **40.** The GitHub token can come from `GITHUB_TOKEN` or the GitHub CLI's login.
 <details><summary>Answer</summary>True</details>
+
+### More multiple choice: audits and JavaScript
+
+**46. What does an audit review that a PR review doesn't?**
+A) Only the diff  B) The whole project, area by area, plus automated checks  C) Only the tests  D) Only dependencies
+<details><summary>Answer</summary>B</details>
+
+**47. Why does every audit area get a fresh conversation?**
+A) The API requires it  B) Small, focused context; predictable cost; one failure doesn't poison the rest  C) To use more tokens  D) Areas run on different models
+<details><summary>Answer</summary>B</details>
+
+**48. What is the overview step for?**
+A) Writing the final report  B) Understanding what the project is for and where bugs would hurt most, shared with every area  C) Running the tests  D) Choosing the model
+<details><summary>Answer</summary>B</details>
+
+**49. What does the file risk score decide?**
+A) Severity of findings  B) The order in which areas are reviewed  C) Which files are skipped  D) The model used
+<details><summary>Answer</summary>B</details>
+
+**50. Why are small areas merged up to about 400 lines?**
+A) Gemini's limit  B) Many tiny areas waste conversations; one huge area spreads attention too thin  C) GitHub's limit  D) To hide coverage
+<details><summary>Answer</summary>B</details>
+
+**51. An audit finding must include…**
+A) A CVE number  B) The exact code it is about, which must be in that file  C) A test  D) A screenshot
+<details><summary>Answer</summary>B</details>
+
+**52. The model quotes real code but gives line 40 when the code is on line 15. What happens?**
+A) Rejected  B) The line is corrected to 15 (if the match is unambiguous)  C) Kept at 40  D) Marked low severity
+<details><summary>Answer</summary>B</details>
+
+**53. Why is REVIEWPILOT.md read from the base branch in PR reviews?**
+A) Speed  B) So a PR cannot rewrite the rules it is reviewed against  C) GitHub requires it  D) The PR branch has no files
+<details><summary>Answer</summary>B</details>
+
+**54. What does the dependency check send to OSV?**
+A) The source code  B) Package names and versions only  C) The lockfile and the code  D) Nothing; it is offline
+<details><summary>Answer</summary>B</details>
+
+**55. Why are secrets masked even in the AI's own explanation?**
+A) To save tokens  B) A security report must not spread the secret further  C) The model requires it  D) For formatting
+<details><summary>Answer</summary>B</details>
+
+**56. Why does the HTML report escape everything from the audited project?**
+A) Styling  B) Malicious code in the project could otherwise run as script in the report (XSS)  C) Size  D) Printing
+<details><summary>Answer</summary>B</details>
+
+**57. Which kind of issue did the AI find LEAST reliably?**
+A) SQL built from strings  B) `eval` on input  C) A cookie missing HttpOnly/Secure (a protection that is absent)  D) Unescaped template output
+<details><summary>Answer</summary>C</details>
+
+**58. Why is DVNA in the benchmark?**
+A) It is small  B) It is held out: written by others, with an answer key from its own solution guide, so the author's bias is removed  C) It has tests  D) It is in Python
+<details><summary>Answer</summary>B</details>
+
+**59. What does `--passes 3` do?**
+A) Uses 3 models  B) Reviews each area 3 times independently and combines the verified findings  C) Runs tests 3 times  D) Retries errors 3 times
+<details><summary>Answer</summary>B</details>
+
+**60. A Gemini 429 says the DAILY quota is used up. ReviewPilot…**
+A) Waits 20 s and retries  B) Skips that model (for an hour) and tries the next  C) Stops the audit  D) Switches to Claude
+<details><summary>Answer</summary>B</details>
+
+### More true or false
+
+**61.** Biome flags "use strict" as redundant in CommonJS files because it assumes ES modules, so ReviewPilot skips that rule.
+<details><summary>Answer</summary>True</details>
+
+**62.** An audit's "no findings" means the whole project was reviewed.
+<details><summary>Answer</summary>False: check the coverage section; areas beyond `--max-areas` are listed as not reviewed.</details>
+
+**63.** Quoted evidence proves a finding is a real vulnerability.
+<details><summary>Answer</summary>False: it proves the finding is about real code; judging it still needs a person.</details>
+
+**64.** On Gemini's free tier, Google may use requests to improve its products, so client code needs a paid tier.
+<details><summary>Answer</summary>True</details>
+
+**65.** The same model on the same project can find very different numbers of issues from run to run.
+<details><summary>Answer</summary>True: 5 and 10 of 15 on DVNA in two runs.</details>

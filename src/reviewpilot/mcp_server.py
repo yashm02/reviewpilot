@@ -8,7 +8,8 @@ with `reviewpilot mcp` (stdio), this exposes:
   get_changes      — changed files and the diff
   read_file        — read part of a file at head
   search_code      — regex search at head
-  run_checks       — linter + tests in the sandbox
+  run_checks       — linters + tests in the sandbox
+  audit_project    — a whole-project audit (no diff needed)
 
 So a user's own assistant can either ask ReviewPilot for a whole review, or act
 as the reviewer itself using ReviewPilot's sandboxed tools.
@@ -19,7 +20,7 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 from reviewpilot import checks, sources
-from reviewpilot.config import get_settings, make_provider, make_sandbox
+from reviewpilot.config import get_settings, make_provider, make_sandbox, provider_factory
 
 server = MCPServer(
     "reviewpilot",
@@ -75,7 +76,7 @@ def read_file(
 
 
 @server.tool()
-def search_code(repo_path: str, pattern: str, glob: str = "**/*.py", head: str = "HEAD") -> str:
+def search_code(repo_path: str, pattern: str, glob: str = "", head: str = "HEAD") -> str:
     """Search the code at `head` with a regular expression."""
     ws = _workspace(repo_path, head, head)
     try:
@@ -90,8 +91,30 @@ def run_checks(repo_path: str, head: str = "HEAD") -> str:
     ws = _workspace(repo_path, head, head)
     try:
         sandbox = make_sandbox(get_settings())
-        lint = checks.format_lint(checks.parse_lint(sandbox.run(ws.root, checks.lint_command([]))))
-        tests = sandbox.run(ws.root, checks.test_command()).summary()
+        lint = checks.format_lint(checks.run_lint(sandbox, ws.root))
+        tests = checks.run_tests(sandbox, ws.root).text()
+        sandbox.close()
         return f"{lint}\n\n{tests}"
     finally:
         sources.cleanup(ws)
+
+
+@server.tool()
+def audit_project(project_path: str, url: str = "", max_areas: int = 10) -> str:
+    """Audit a whole project folder (not a diff): automated checks, then an AI review
+    area by area. Optionally also checks the live website at `url`. Returns Markdown."""
+    from reviewpilot.audit import AuditOptions, run_audit
+    from reviewpilot.report import audit_markdown
+
+    settings = get_settings()
+    sandbox = make_sandbox(settings)
+    new_provider = provider_factory(settings)
+    try:
+        result = run_audit(
+            Path(project_path).expanduser().resolve(), new_provider, sandbox,
+            AuditOptions(max_areas=max_areas, min_confidence=settings.min_confidence,
+                         url=url or None),
+        )  # fmt: skip
+        return audit_markdown(result)
+    finally:
+        sandbox.close()

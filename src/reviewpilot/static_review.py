@@ -4,6 +4,8 @@ This is the yardstick for the agent. If the agent cannot beat "run ruff and
 pytest and report what fails", it is not adding value.
 """
 
+from pathlib import Path
+
 from reviewpilot import checks
 from reviewpilot.agent import AgentResult
 from reviewpilot.models import Finding, Review
@@ -11,10 +13,12 @@ from reviewpilot.verify import verify_findings
 from reviewpilot.workspace import Workspace
 
 
-def _severity(code: str) -> tuple[str, str]:
-    if code.startswith("S"):
+def _severity(issue: checks.LintIssue) -> tuple[str, str]:
+    if issue.is_security:
         return "high", "security"
-    if code.startswith(("F", "B", "PLE", "BLE")):
+    if issue.tool == "ruff" and issue.code.startswith(("F", "B", "PLE", "BLE")):
+        return "medium", "bug"
+    if issue.tool == "biome" and issue.code.startswith(("correctness/", "suspicious/")):
         return "medium", "bug"
     return "low", "maintainability"
 
@@ -24,13 +28,16 @@ def static_review(workspace: Workspace, sandbox) -> AgentResult:
 
     started = time.perf_counter()
     root = workspace.root
-    changed = [p for p, f in workspace.diff.files.items() if not f.is_removed and p.endswith(".py")]
+    exts = checks.PY_EXTS | checks.JS_EXTS
+    changed = [
+        p for p, f in workspace.diff.files.items() if not f.is_removed and Path(p).suffix in exts
+    ]
     findings: list[Finding] = []
 
-    lint = checks.parse_lint(sandbox.run(root, checks.lint_command(changed)))
+    lint = checks.run_lint(sandbox, root, changed).issues if changed else []
     for issue in lint:
         if workspace.diff.near_change(issue.path, issue.line, tolerance=0):
-            severity, category = _severity(issue.code)
+            severity, category = _severity(issue)
             findings.append(
                 Finding(
                     path=issue.path, line=issue.line, severity=severity, category=category,
@@ -39,9 +46,14 @@ def static_review(workspace: Workspace, sandbox) -> AgentResult:
                 )
             )  # fmt: skip
 
-    tests = checks.parse_tests(sandbox.run(root, checks.test_command()))
+    tests = checks.run_tests(sandbox, root)
     first_change = next(
-        ((p, min(f.added_lines)) for p, f in workspace.diff.files.items() if f.added_lines), None
+        (
+            (p, min(f.added_lines | f.removed_at))
+            for p, f in workspace.diff.files.items()
+            if f.added_lines or f.removed_at
+        ),
+        None,
     )
     if tests.failed or tests.errors:
         if first_change:
@@ -58,12 +70,9 @@ def static_review(workspace: Workspace, sandbox) -> AgentResult:
     verdict = (
         "request_changes" if any(f.severity in ("high", "critical") for f in kept) else "comment"
     )
-    summary = (
-        f"Static checks: {len(lint)} lint issue(s), "
-        f"tests {tests.passed} passed / {tests.failed} failed."
-    )
+    summary = f"Static checks: {len(lint)} lint issue(s); tests: {tests.short()}."
     return AgentResult(
         review=Review(summary=summary, verdict=verdict if kept else "approve", findings=kept),
-        status="completed", message="", provider="static", model="ruff+pytest", rejected=rejected,
+        status="completed", message="", provider="static", model="linters+tests", rejected=rejected,
         seconds=round(time.perf_counter() - started, 1),
     )  # fmt: skip

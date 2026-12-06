@@ -12,3 +12,4 @@ wheels/
 .env
 bench/results/2*.json
 .pytest_cache/
+bench/results/audit-2*.json

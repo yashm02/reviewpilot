@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     # docker: isolated container (default, safe for untrusted PRs) | local: plain subprocess
     sandbox: str = "docker"
-    sandbox_image: str = "reviewpilot-sandbox:1"
+    sandbox_image: str = "reviewpilot-sandbox:2"
 
     max_turns: int = 14
     max_tool_calls: int = 30
@@ -65,6 +65,21 @@ def make_provider(settings: Settings, choice: str | None = None):
         models = [m.strip() for m in settings.gemini_models.split(",") if m.strip()]
         return GeminiAgent(models, settings.gemini_api_key.get_secret_value())
     raise SystemExit(f"unknown provider: {choice}")
+
+
+def provider_factory(settings: Settings, choice: str | None = None):
+    """For audits, which hold one conversation per step: None for the static
+    reviewer, else a function returning a fresh provider each call. The first
+    provider is built now, so a missing API key fails immediately."""
+    first = make_provider(settings, choice)
+    if first is None:
+        return None
+    pending = [first]
+
+    def new_provider():
+        return pending.pop() if pending else make_provider(settings, choice)
+
+    return new_provider
 
 
 def make_sandbox(settings: Settings, choice: str | None = None):

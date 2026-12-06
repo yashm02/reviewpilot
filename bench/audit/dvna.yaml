@@ -1,0 +1,68 @@
+# Held-out audit benchmark: a third-party vulnerable app (see bench/third_party/README.md).
+cases:
+- id: dvna
+  app: third_party/dvna
+  description: 'Damn Vulnerable NodeJS Application (Appsecco): held-out, vulnerabilities from its own solution guide. CSRF, the X-Powered-By header and insufficient logging are documented too but have no single line to point at, so they are not scored.'
+  max_areas: 12
+  edits: []
+  issues:
+  - id: sql-injection-user-search
+    file: core/appHandler.js
+    line_contains: SELECT name,id FROM Users WHERE login='
+    kind: security
+  - id: command-injection-ping
+    file: core/appHandler.js
+    line_contains: exec('ping -c 2 ' + req.body.address
+    kind: security
+  - id: predictable-reset-token
+    file: core/authHandler.js
+    line_contains: if (req.query.token == md5(req.query.login))
+    kind: security
+  - id: hardcoded-session-secret
+    file: server.js
+    line_contains: 'secret: ''keyboard cat'''
+    kind: security
+  - id: password-hashes-exposed
+    file: core/appHandler.js
+    line_contains: db.User.findAll({}).then(users
+    kind: security
+  - id: xxe-bulk-import
+    file: core/appHandler.js
+    line_contains: noent:true
+    kind: security
+  - id: users-api-no-admin-check
+    file: routes/app.js
+    line_contains: router.get('/admin/usersapi', authHandler.isAuthenticated, appHandler.listUsersAPI)
+    kind: security
+  - id: edit-any-user
+    file: core/appHandler.js
+    line_contains: module.exports.userEditSubmit = function
+    kind: security
+  - id: calculator-code-execution
+    file: core/appHandler.js
+    line_contains: mathjs.eval(req.body.eqn)
+    kind: security
+  - id: reflected-xss-search
+    file: views/app/products.ejs
+    line_contains: <%- output.searchTerm %>
+    kind: security
+  - id: stored-xss-products
+    file: views/app/products.ejs
+    line_contains: <%- output.products[i].name %>
+    kind: security
+  - id: insecure-deserialization
+    file: core/appHandler.js
+    line_contains: serialize.unserialize(
+    kind: security
+  - id: open-redirect
+    file: core/appHandler.js
+    line_contains: res.redirect(req.query.url)
+    kind: security
+  - id: vulnerable-mathjs
+    file: package.json
+    line_contains: '"mathjs": "3.10.1"'
+    kind: dependency
+  - id: sql-logging
+    file: models/index.js
+    line_contains: new Sequelize(config.database
+    kind: security

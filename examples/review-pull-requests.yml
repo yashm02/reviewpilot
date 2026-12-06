@@ -23,7 +23,7 @@ jobs:
       - name: Build the sandbox
         run: |
           git clone --depth 1 https://github.com/yashm02/reviewpilot /tmp/rp
-          docker build -t reviewpilot-sandbox:1 -f /tmp/rp/src/reviewpilot/sandbox.Dockerfile /tmp/rp/src/reviewpilot
+          docker build -t reviewpilot-sandbox:2 -f /tmp/rp/src/reviewpilot/sandbox.Dockerfile /tmp/rp/src/reviewpilot
       - name: Review
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

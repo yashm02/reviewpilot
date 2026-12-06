@@ -14,7 +14,7 @@ adapter hides that, so the loop, budgets and verification are shared.
 
 import time
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from reviewpilot.tools import Tool
 
@@ -135,6 +135,9 @@ class GeminiAgent:
     TIMEOUT_MS = 60_000
     COOLDOWN_S = 300
     RATE_LIMIT_WAIT_S = 20
+    DAILY_COOLDOWN_S = 3600
+    MAX_TURN_S = 180  # give up on a turn after this long, however many retries are left
+    _shared_cooling: ClassVar[dict[str, float]] = {}  # model -> time it may be tried again
 
     def __init__(self, models: list[str], api_key: str, client=None, sleep=time.sleep):
         if client is None:
@@ -152,7 +155,10 @@ class GeminiAgent:
         self.models = models
         self.model = models[0]
         self._pinned: str | None = None  # stay on one model once it works (thought signatures)
-        self._cooling: dict[str, float] = {}
+        # Circuit breaker, shared by every Gemini conversation in this process: an
+        # audit starts a new conversation per area, and none of them should retry
+        # a model that just failed or used up its daily quota.
+        self._cooling = GeminiAgent._shared_cooling
         self._contents: list = []
         self._config = None
 
@@ -187,8 +193,12 @@ class GeminiAgent:
         from google.genai import errors as genai_errors
 
         problems = []
+        started = time.monotonic()
         for model in self._candidates():
             for attempt in range(3):
+                if time.monotonic() - started > self.MAX_TURN_S:
+                    problems.append(f"gave up after {self.MAX_TURN_S}s of retries")
+                    raise AgentError("Gemini: no model answered. " + " | ".join(problems))
                 try:
                     resp = self._client.models.generate_content(
                         model=model, contents=self._contents, config=self._config
@@ -196,6 +206,11 @@ class GeminiAgent:
                 except (genai_errors.APIError, httpx.HTTPError) as e:
                     code = getattr(e, "code", None)
                     overloaded = isinstance(e, httpx.TimeoutException) or bool(code and code >= 500)
+                    if code == 429 and "PerDay" in str(e):
+                        # daily quota: waiting will not help today; skip this model
+                        problems.append(f"{model}: daily quota used up")
+                        self._cooling[model] = time.monotonic() + self.DAILY_COOLDOWN_S
+                        break
                     if code == 429:  # per-minute quota: wait, then retry the same model
                         problems.append(f"{model}: rate limited")
                         self._sleep(self.RATE_LIMIT_WAIT_S)

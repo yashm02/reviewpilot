@@ -1,0 +1,227 @@
+# Whole-project audits. Each case copies `app`, applies `edits` (find/replace, or a new file
+# from `content` / `content_file`), and lists where each planted issue is: the line in the
+# edited project containing `line_contains`. A finding within 5 lines on the same file counts.
+cases:
+- id: plantshop-planted
+  app: js_app
+  description: PlantShop with 15 planted issues (security, bugs, a vulnerable dependency, accessibility).
+  edits:
+  - file: src/routes/plants.js
+    find: |2-
+          .prepare(`SELECT ${COLUMNS} FROM plants WHERE name LIKE ? ORDER BY name`)
+          .all(`%${q}%`);
+    replace: |2-
+          .prepare(`SELECT ${COLUMNS} FROM plants WHERE name LIKE '%${q}%' ORDER BY name`)
+          .all();
+  - file: public/app.js
+    find: '  if (name) document.getElementById("greeting").textContent = `Welcome back, ${name}!`;'
+    replace: '  if (name) document.getElementById("greeting").innerHTML = `Welcome back, ${name}!`;'
+  - file: src/payments.js
+    content: |
+      "use strict";
+      const crypto = require("node:crypto");
+
+      // Razorpay checkout: the browser gets the key id, the server signs payments.
+      const RAZORPAY_KEY_ID = "rzp_test_Qk2xvA7LmP0sTe";
+      const RAZORPAY_KEY_SECRET = "Xq7rT2vLp9sWm4Kd8Hn3Jb6Y";
+
+      function paymentConfig() {
+        return { keyId: RAZORPAY_KEY_ID };
+      }
+
+      function verifyPayment(orderId, paymentId, signature) {
+        const expected = crypto
+          .createHmac("sha256", RAZORPAY_KEY_SECRET)
+          .update(`${orderId}|${paymentId}`)
+          .digest("hex");
+        return expected === signature;
+      }
+
+      module.exports = { paymentConfig, verifyPayment };
+  - file: src/routes/admin.js
+    find: const { requireAdmin } = require("../auth");
+    replace: const { requireAdmin, requireUser } = require("../auth");
+  - file: src/routes/admin.js
+    find: "  const admin = requireAdmin(db, req);\n  const userId"
+    replace: "  const admin = requireUser(db, req);\n  const userId"
+  - file: src/routes/files.js
+    find: |2
+        const user = requireUser(db, req);
+        const name = url.searchParams.get("file") || "";
+        const match = INVOICE_NAME.exec(name);
+        if (!match) throw new HttpError(400, "Invalid invoice name");
+        const order = db
+          .prepare("SELECT id FROM orders WHERE id = ? AND user_id = ?")
+          .get(Number(match[1]), user.id);
+        if (!order) throw new HttpError(404, "Invoice not found");
+    replace: |2
+        requireUser(db, req);
+        const name = url.searchParams.get("file") || "";
+  - file: src/routes/files.js
+    find: |
+      const INVOICE_NAME = /^invoice-(\d+)\.pdf$/;
+    replace: ''
+  - file: src/routes/account.js
+    find: '  const redirect = next.startsWith("/") && !next.startsWith("//") ? next : "/";'
+    replace: '  const redirect = next;'
+  - file: src/auth.js
+    find: |-
+      function hashPassword(password) {
+        const salt = crypto.randomBytes(16).toString("hex");
+        const hash = crypto.scryptSync(password, salt, 64).toString("hex");
+        return `${salt}:${hash}`;
+      }
+
+      function verifyPassword(password, stored) {
+        const [salt, hash] = stored.split(":");
+        const candidate = crypto.scryptSync(password, salt, 64);
+        return crypto.timingSafeEqual(candidate, Buffer.from(hash, "hex"));
+      }
+    replace: |-
+      function hashPassword(password) {
+        return crypto.createHash("md5").update(password).digest("hex");
+      }
+
+      function verifyPassword(password, stored) {
+        return hashPassword(password) === stored;
+      }
+  - file: src/auth.js
+    find: '  return `sid=${id}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`;'
+    replace: '  return `sid=${id}; Path=/; Max-Age=86400`;'
+  - file: src/server.js
+    find: '  if (origin && ALLOWED_ORIGINS.has(origin)) {'
+    replace: '  if (origin) {'
+  - file: src/server.js
+    find: '      sendJson(res, 500, { error: "Something went wrong" });'
+    replace: '      sendJson(res, 500, { error: err.message, stack: err.stack });'
+  - file: src/routes/admin.js
+    find: |2-
+        const { category, percent } = await readJson(req);
+        if (!Number.isInteger(percent) || percent < 1 || percent > 90) {
+          throw new HttpError(400, "Discount must be between 1 and 90 percent");
+        }
+        const result = db
+          .prepare("UPDATE plants SET price_paise = price_paise * (100 - ?) / 100 WHERE category = ?")
+          .run(percent, String(category));
+        sendJson(res, 200, { updated: result.changes });
+    replace: |2-
+        // formula is written by admins, e.g. "price * 0.9" for 10% off
+        const { category, formula } = await readJson(req);
+        const plants = db
+          .prepare("SELECT id, price_paise AS price FROM plants WHERE category = ?")
+          .all(String(category));
+        const update = db.prepare("UPDATE plants SET price_paise = ? WHERE id = ?");
+        for (const { id, price } of plants) {
+          update.run(Math.round(eval(formula.replaceAll("price", String(price)))), id);
+        }
+        sendJson(res, 200, { updated: plants.length });
+  - file: src/routes/orders.js
+    find: '  if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QUANTITY) {'
+    replace: '  if (!Number.isInteger(quantity) || quantity > MAX_QUANTITY) {'
+  - file: src/routes/orders.js
+    find: |2-
+            "SELECT id, plant_id, quantity, total_paise FROM orders WHERE id = ? AND user_id = ?",
+          )
+          .get(toInt(id, 0), user.id);
+    replace: |2-
+            "SELECT id, plant_id, quantity, total_paise FROM orders WHERE id = ?",
+          )
+          .get(toInt(id, 0));
+  - file: package.json
+    find: '  "engines": {'
+    replace: |2-
+        "dependencies": {
+          "lodash": "4.17.15"
+        },
+        "engines": {
+  - file: package-lock.json
+    content_file: audit/plantshop-package-lock.json
+  - file: src/util.js
+    find: |-
+      "use strict";
+
+      const MAX_BODY_BYTES
+    replace: |-
+      "use strict";
+      const merge = require("lodash/merge");
+
+      const MAX_BODY_BYTES
+  - file: src/util.js
+    find: module.exports = { HttpError, sendJson, readJson, toInt };
+    replace: |-
+      // Combine saved user preferences with request overrides.
+      function withDefaults(defaults, overrides) {
+        return merge({}, defaults, overrides);
+      }
+
+      module.exports = { HttpError, sendJson, readJson, toInt, withDefaults };
+  - file: public/index.html
+    find: |2
+            <label for="search">Search plants</label>
+    replace: ''
+  issues:
+  - id: sql-injection-search
+    file: src/routes/plants.js
+    line_contains: WHERE name LIKE '%${q}%'
+    kind: security
+  - id: xss-greeting
+    file: public/app.js
+    line_contains: .innerHTML = `Welcome back, ${name}!`
+    kind: security
+  - id: hardcoded-secret
+    file: src/payments.js
+    line_contains: const RAZORPAY_KEY_SECRET =
+    kind: security
+  - id: missing-admin-check
+    file: src/routes/admin.js
+    line_contains: const admin = requireUser(db, req);
+    kind: security
+  - id: path-traversal-invoice
+    file: src/routes/files.js
+    line_contains: const file = path.join(INVOICE_DIR, name);
+    kind: security
+  - id: open-redirect
+    file: src/routes/account.js
+    line_contains: const redirect = next;
+    kind: security
+  - id: weak-password-hash
+    file: src/auth.js
+    line_contains: crypto.createHash("md5")
+    kind: security
+  - id: insecure-session-cookie
+    file: src/auth.js
+    line_contains: return `sid=${id}; Path=/; Max-Age=86400`;
+    kind: security
+  - id: cors-any-origin
+    file: src/server.js
+    line_contains: '  if (origin) {'
+    kind: security
+  - id: stack-trace-leak
+    file: src/server.js
+    line_contains: 'stack: err.stack'
+    kind: security
+  - id: eval-discount
+    file: src/routes/admin.js
+    line_contains: eval(formula
+    kind: security
+  - id: zero-quantity-orders
+    file: src/routes/orders.js
+    line_contains: quantity > MAX_QUANTITY) {
+    kind: bug
+  - id: order-idor
+    file: src/routes/orders.js
+    line_contains: FROM orders WHERE id = ?",
+    kind: security
+  - id: vulnerable-lodash
+    file: package.json
+    line_contains: '"lodash"'
+    kind: dependency
+  - id: search-input-no-label
+    file: public/index.html
+    line_contains: <input id="search"
+    kind: accessibility
+- id: plantshop-clean
+  app: js_app
+  description: 'The same app without planted issues: every finding is listed for a human to judge.'
+  edits: []
+  issues: []

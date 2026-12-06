@@ -39,7 +39,14 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 [tool.ruff.lint.per-file-ignores]
 "src/reviewpilot/agent.py" = ["E501"]  # the system prompt is prose
 "src/reviewpilot/tools.py" = ["E501"]  # tool descriptions are prose
+"src/reviewpilot/audit.py" = ["E501"]  # prompts are prose
+"src/reviewpilot/site_check.py" = ["E501"]  # explanations are prose
+"src/reviewpilot/report_html.py" = ["E501"]  # CSS and markup
+"src/reviewpilot/secrets_scan.py" = ["E501"]  # pattern tables
+"src/reviewpilot/inventory.py" = ["E501"]  # pattern tables
+"src/reviewpilot/deps_audit.py" = ["E501"]
 "bench/**" = ["ALL"]  # deliberately buggy benchmark code
+"tests/**" = ["E501"]  # fixture data
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

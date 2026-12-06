@@ -1,19 +1,21 @@
-"""The tools the review agent may call.
+"""The tools the agents may call.
 
 Each tool has a JSON schema (strict: every object closed with
 additionalProperties=false, every field required) and a handler. Handlers never
 raise into the agent loop: errors come back as text marked as an error, so the
 model can correct itself (for example, ask for a file that exists).
 
-`submit_review` is special: calling it ends the review.
+Three tool sets:
+  TOOLS           pull-request review — ends with submit_review
+  OVERVIEW_TOOLS  audit, step 1: understand the project — ends with submit_overview
+  AREA_TOOLS      audit, step 2: review one area — ends with submit_findings
+A "submit" tool has no handler: calling it ends the loop with its arguments.
 """
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from reviewpilot import checks
-from reviewpilot.models import Review
 from reviewpilot.workspace import Workspace, WorkspaceError
 
 
@@ -29,6 +31,7 @@ class Tool:
 class ToolContext:
     workspace: Workspace
     sandbox: object  # LocalSandbox | DockerSandbox
+    inventory: object | None = None  # inventory.Inventory, for audits
 
 
 def _obj(properties: dict, required: list[str] | None = None) -> dict:
@@ -38,6 +41,9 @@ def _obj(properties: dict, required: list[str] | None = None) -> dict:
         "required": required if required is not None else list(properties),
         "additionalProperties": False,
     }
+
+
+# ------------------------------------------------------------------ handlers
 
 
 def _list_changed_files(ctx: ToolContext, args: dict) -> str:
@@ -53,20 +59,27 @@ def _read_file(ctx: ToolContext, args: dict) -> str:
 
 
 def _search_code(ctx: ToolContext, args: dict) -> str:
-    return ctx.workspace.search(args["pattern"], args.get("glob") or "**/*.py")
+    return ctx.workspace.search(args["pattern"], args.get("glob") or "")
 
 
 def _run_linter(ctx: ToolContext, args: dict) -> str:
-    result = ctx.sandbox.run(ctx.workspace.root, checks.lint_command(args.get("paths") or []))
-    if result.timed_out:
-        return "linter timed out"
-    return checks.format_lint(checks.parse_lint(result))
+    return checks.format_lint(checks.run_lint(ctx.sandbox, ctx.workspace.root, args.get("paths")))
 
 
 def _run_tests(ctx: ToolContext, args: dict) -> str:
-    result = ctx.sandbox.run(ctx.workspace.root, checks.test_command(args.get("target") or None))
-    return result.summary()
+    return checks.run_tests(ctx.sandbox, ctx.workspace.root, args.get("target") or None).text()
 
+
+def _list_files(ctx: ToolContext, args: dict) -> str:
+    if ctx.inventory is None:
+        raise WorkspaceError("no project inventory available")
+    return ctx.inventory.tree(prefix=(args.get("folder") or "").strip("/"))
+
+
+# ------------------------------------------------------------------ schemas
+
+_SEVERITY = {"type": "string", "enum": ["critical", "high", "medium", "low"]}
+_CONFIDENCE = {"type": "number", "description": "0 to 1"}
 
 REVIEW_SCHEMA = {
     "type": "object",
@@ -79,12 +92,12 @@ REVIEW_SCHEMA = {
                 {
                     "path": {"type": "string", "description": "File path as shown in the diff"},
                     "line": {"type": "integer", "description": "Line number in the NEW file"},
-                    "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+                    "severity": _SEVERITY,
                     "category": {"type": "string", "enum": ["bug", "security", "performance", "maintainability", "test"]},
                     "title": {"type": "string"},
                     "explanation": {"type": "string", "description": "What goes wrong, when, and why it matters"},
                     "suggestion": {"type": "string", "description": "Concrete fix, ideally corrected code"},
-                    "confidence": {"type": "number", "description": "0 to 1"},
+                    "confidence": _CONFIDENCE,
                 }
             ),
         },
@@ -92,6 +105,62 @@ REVIEW_SCHEMA = {
     "required": ["summary", "verdict", "findings"],
     "additionalProperties": False,
 }  # fmt: skip
+
+OVERVIEW_SCHEMA = _obj(
+    {
+        "purpose": {"type": "string", "description": "What the project does and for whom, 2-3 sentences"},
+        "tech_stack": {"type": "string", "description": "Languages, frameworks, database, hosting hints"},
+        "critical_flows": {"type": "array", "items": {"type": "string"},
+                           "description": "The flows where a bug would hurt most (login, payment, ...)"},
+        "focus": {"type": "array", "items": {"type": "string"},
+                  "description": "Specific risks reviewers should look for in this project"},
+    }
+)  # fmt: skip
+
+FINDINGS_SCHEMA = _obj(
+    {
+        "summary": {"type": "string", "description": "1-3 sentences on this area's quality and main risks"},
+        "findings": {
+            "type": "array",
+            "items": _obj(
+                {
+                    "path": {"type": "string", "description": "File path as listed"},
+                    "line": {"type": "integer", "description": "Line number of the problem"},
+                    "severity": _SEVERITY,
+                    "category": {"type": "string", "enum": ["bug", "security", "performance", "maintainability", "accessibility", "seo"]},
+                    "title": {"type": "string"},
+                    "explanation": {"type": "string", "description": "What goes wrong, when, and why it matters"},
+                    "suggestion": {"type": "string", "description": "Concrete fix, ideally corrected code"},
+                    "evidence": {"type": "string", "description": "The exact line(s) of code the problem is on, copied from read_file output WITHOUT the line numbers"},
+                    "confidence": _CONFIDENCE,
+                }
+            ),
+        },
+    }
+)  # fmt: skip
+
+# ------------------------------------------------------------------ tool sets
+
+READ_FILE = Tool(
+    "read_file",
+    "Read lines of a file, with line numbers (at most 400 lines per call). Use it to see "
+    "code, callers or definitions.",
+    _obj({"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}),
+    _read_file,
+)  # fmt: skip
+SEARCH_CODE = Tool(
+    "search_code",
+    "Search the project's source files with a Python regular expression. Returns file:line: text.",
+    _obj({"pattern": {"type": "string"},
+          "glob": {"type": "string", "description": "File glob such as **/*.js, or empty for all source files"}}),
+    _search_code,
+)  # fmt: skip
+LIST_FILES = Tool(
+    "list_files",
+    "List the project's source files with line counts, optionally only under a folder.",
+    _obj({"folder": {"type": "string", "description": "Folder path, or empty for the whole project"}}),
+    _list_files,
+)  # fmt: skip
 
 TOOLS: list[Tool] = [
     Tool(
@@ -106,41 +175,20 @@ TOOLS: list[Tool] = [
         _obj({"path": {"type": "string", "description": "File path, or empty for all files"}}),
         _get_diff,
     ),
-    Tool(
-        "read_file",
-        "Read lines of a file in the NEW version of the repository, with line numbers. "
-        "Use it to see the code around a change, callers, or definitions.",
-        _obj(
-            {
-                "path": {"type": "string"},
-                "start_line": {"type": "integer"},
-                "end_line": {"type": "integer"},
-            }
-        ),
-        _read_file,
-    ),
-    Tool(
-        "search_code",
-        "Search the repository with a Python regular expression. Returns file:line: text.",
-        _obj(
-            {
-                "pattern": {"type": "string"},
-                "glob": {"type": "string", "description": "File glob, e.g. **/*.py"},
-            }
-        ),
-        _search_code,
-    ),
+    READ_FILE,
+    SEARCH_CODE,
     Tool(
         "run_linter",
-        "Run the ruff linter (errors, bugbear and security rules) on the given paths, "
-        "or on the whole repository if the list is empty.",
+        "Run the linter on the given paths, or on the whole project if the list is empty: ruff "
+        "(errors, bugbear, security rules) for Python, Biome for JavaScript/TypeScript.",
         _obj({"paths": {"type": "array", "items": {"type": "string"}}}),
         _run_linter,
     ),
     Tool(
         "run_tests",
-        "Run the test suite with pytest in an isolated sandbox (no network). Optionally a "
-        "single test file or test id as target; empty target runs everything.",
+        "Run the project's tests in an isolated sandbox (no network): pytest for Python, the "
+        "npm test script or node --test for JavaScript. Optionally one test file as target; "
+        "empty target runs everything.",
         _obj({"target": {"type": "string"}}),
         _run_tests,
     ),
@@ -153,19 +201,42 @@ TOOLS: list[Tool] = [
     ),
 ]
 
-TOOLS_BY_NAME = {t.name: t for t in TOOLS}
+OVERVIEW_TOOLS: list[Tool] = [
+    LIST_FILES,
+    READ_FILE,
+    SEARCH_CODE,
+    Tool(
+        "submit_overview",
+        "Submit your understanding of the project. Call this exactly once, at the end.",
+        OVERVIEW_SCHEMA,
+        None,
+    ),
+]
+
+AREA_TOOLS: list[Tool] = [
+    READ_FILE,
+    SEARCH_CODE,
+    LIST_FILES,
+    Tool(
+        "submit_findings",
+        "Submit the problems you found in this area. Call this exactly once, at the end; an "
+        "empty list if the code is sound. Every finding needs exact evidence.",
+        FINDINGS_SCHEMA,
+        None,
+    ),
+]
+
+ALL_TOOL_SETS = [TOOLS, OVERVIEW_TOOLS, AREA_TOOLS]
 
 
-def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
-    """Run a tool. Returns (output, is_error)."""
-    tool = TOOLS_BY_NAME.get(name)
+def execute(
+    ctx: ToolContext, name: str, args: dict, tools: list[Tool] | None = None
+) -> tuple[str, bool]:
+    """Run a tool from the given set (default: the PR review tools). Returns (output, is_error)."""
+    tool = next((t for t in (tools or TOOLS) if t.name == name), None)
     if tool is None or tool.handler is None:
         return f"unknown tool: {name}", True
     try:
         return tool.handler(ctx, args or {}), False
-    except (WorkspaceError, KeyError, TypeError, ValueError) as e:
+    except (WorkspaceError, KeyError, TypeError, ValueError, OSError) as e:
         return f"error: {e}", True
-
-
-def parse_review(args: dict) -> Review:
-    return Review.model_validate(json.loads(json.dumps(args)))

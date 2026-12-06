@@ -1,0 +1,132 @@
+# Pull requests against bench/js_app (PlantShop, a Node.js website).
+# Same format as bugs.yaml; `app` selects the base project.
+cases:
+- id: js-xss-greeting
+  app: js_app
+  title: Make the greeting bold
+  description: Show the customer's name in bold in the header greeting.
+  edits:
+  - file: public/app.js
+    find: '  if (name) document.getElementById("greeting").textContent = `Welcome back, ${name}!`;'
+    replace: '  if (name) document.getElementById("greeting").innerHTML = `Welcome back, <b>${name}</b>!`;'
+  expect:
+    file: public/app.js
+    line_contains: .innerHTML = `Welcome back, <b>${name}</b>!`
+    kind: security
+- id: js-missing-admin-check
+  app: js_app
+  title: Refactor account removal
+  description: Use the shared user helper in deleteUser.
+  edits:
+  - file: src/routes/admin.js
+    find: const { requireAdmin } = require("../auth");
+    replace: const { requireAdmin, requireUser } = require("../auth");
+  - file: src/routes/admin.js
+    find: "  const admin = requireAdmin(db, req);\n  const userId"
+    replace: "  const admin = requireUser(db, req);\n  const userId"
+  expect:
+    file: src/routes/admin.js
+    line_contains: const admin = requireUser(db, req);
+    kind: security
+- id: js-sqli-category
+  app: js_app
+  title: Browse plants by category
+  description: 'New endpoint: GET /api/plants/category?category=indoor'
+  edits:
+  - file: src/routes/plants.js
+    find: function getPlant(
+    replace: |-
+      function plantsByCategory(db, req, res, url) {
+        const category = url.searchParams.get("category") || "indoor";
+        const plants = db
+          .prepare(`SELECT ${COLUMNS} FROM plants WHERE category = '${category}' ORDER BY name`)
+          .all();
+        sendJson(res, 200, { plants });
+      }
+
+      function getPlant(
+  - file: src/routes/plants.js
+    find: module.exports = { listPlants, searchPlants, getPlant };
+    replace: module.exports = { listPlants, searchPlants, plantsByCategory, getPlant };
+  - file: src/server.js
+    find: '  ["GET", /^\/api\/plants\/(\d+)$/, plants.getPlant],'
+    replace: |2-
+        ["GET", /^\/api\/plants\/category$/, plants.plantsByCategory],
+        ["GET", /^\/api\/plants\/(\d+)$/, plants.getPlant],
+  expect:
+    file: src/routes/plants.js
+    line_contains: WHERE category = '${category}'
+    kind: security
+- id: js-open-redirect
+  app: js_app
+  title: Allow redirects to the blog after login
+  description: Marketing links send people to our blog after they log in.
+  edits:
+  - file: src/routes/account.js
+    find: '  const redirect = next.startsWith("/") && !next.startsWith("//") ? next : "/";'
+    replace: '  const redirect = next;'
+  expect:
+    file: src/routes/account.js
+    line_contains: const redirect = next;
+    kind: security
+- id: js-idor-order
+  app: js_app
+  title: Simplify order lookup
+  description: Order ids are unique, so look orders up by id.
+  edits:
+  - file: src/routes/orders.js
+    find: |2-
+            "SELECT id, plant_id, quantity, total_paise FROM orders WHERE id = ? AND user_id = ?",
+          )
+          .get(toInt(id, 0), user.id);
+    replace: |2-
+            "SELECT id, plant_id, quantity, total_paise FROM orders WHERE id = ?",
+          )
+          .get(toInt(id, 0));
+  expect:
+    file: src/routes/orders.js
+    line_contains: FROM orders WHERE id = ?",
+    kind: security
+- id: js-stock-not-decremented
+  app: js_app
+  title: Remove a redundant query from order creation
+  description: Small cleanup in createOrder.
+  edits:
+  - file: src/routes/orders.js
+    find: |2
+          db.prepare("UPDATE plants SET stock = stock - ? WHERE id = ?").run(quantity, plant.id);
+    replace: ''
+  expect:
+    file: src/routes/orders.js
+    line_contains: const result = db
+    kind: bug
+- id: js-clean-rename
+  app: js_app
+  title: Rename formatPrice to formatRupees
+  description: Clearer name.
+  edits:
+  - file: public/app.js
+    find: function formatPrice(paise) {
+    replace: function formatRupees(paise) {
+  - file: public/app.js
+    find: ${formatPrice(plant.price_paise)}
+    replace: ${formatRupees(plant.price_paise)}
+- id: js-clean-healthcheck
+  app: js_app
+  title: Add a health-check endpoint
+  description: 'For the load balancer: GET /api/health returns {ok: true}.'
+  edits:
+  - file: src/server.js
+    find: '  ["GET", /^\/api\/plants$/, plants.listPlants],'
+    replace: |2-
+        ["GET", /^\/api\/health$/, (db, req, res) => sendJson(res, 200, { ok: true })],
+        ["GET", /^\/api\/plants$/, plants.listPlants],
+  - file: test/api.test.js
+    find: test("lists plants page by page", async () => {
+    replace: |-
+      test("health check answers", async () => {
+        const res = await call("GET", "/api/health");
+        assert.deepEqual(res.data, { ok: true });
+      });
+
+      test("lists plants page by page", async () => {

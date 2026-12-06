@@ -17,7 +17,7 @@ from reviewpilot.models import Finding
 from reviewpilot.providers import AnthropicAgent, GeminiAgent, ScriptedAgent, ToolCall, Turn
 from reviewpilot.report import to_markdown
 from reviewpilot.sandbox import LocalSandbox
-from reviewpilot.tools import TOOLS, execute
+from reviewpilot.tools import ALL_TOOL_SETS, TOOLS, execute
 from reviewpilot.verify import verify_findings
 from reviewpilot.workspace import WorkspaceError
 
@@ -237,8 +237,9 @@ def test_every_tool_schema_is_strict():
         if schema.get("type") == "array":
             check(schema["items"])
 
-    for tool in TOOLS:
-        check(tool.schema)
+    for tools in ALL_TOOL_SETS:
+        for tool in tools:
+            check(tool.schema)
 
 
 # ------------------------------------------------------------------ providers
